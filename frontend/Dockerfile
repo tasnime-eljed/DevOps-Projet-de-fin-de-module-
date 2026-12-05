@@ -19,8 +19,16 @@ RUN npm run build \
  && test -f dist/DepartementEmployee/browser/index.html
 
 # ---------- Etape 2 : Nginx ----------
-# Image officielle NGINX Inc. qui s'execute sans les droits root (port interne 8088)
-FROM nginxinc/nginx-unprivileged:stable-alpine
+# Image officielle NGINX Inc. qui s'execute sans les droits root (port interne 8088).
+# Branche "mainline" : elle recoit les correctifs de securite de nginx en premier
+# (la branche "stable" 1.30.6 contenait 4 failles CRITICAL signalees par Trivy).
+FROM nginxinc/nginx-unprivileged:mainline-alpine
+
+# Correctifs de securite des paquets Alpine (failles signalees par Trivy),
+# puis retour a l'utilisateur non-root de l'image (uid 101)
+USER root
+RUN apk upgrade --no-cache
+USER 101
 
 # Configuration : fichiers Angular + routage SPA + reverse proxy des API
 COPY nginx.conf /etc/nginx/conf.d/default.conf

@@ -50,10 +50,11 @@ Grâce au reverse proxy Nginx, le navigateur ne parle qu'à une seule origine (`
 | Partie | Technologies |
 |---|---|
 | Frontend | Angular 20, TypeScript 5.9, Bootstrap 5.3, ngx-toastr, @auth0/angular-jwt, Nginx |
-| Backend | Java 17, Spring Boot 4.1.1, Spring Data JPA / REST, Spring Security, JWT (Auth0), Lombok |
+| Backend | Java 17, Spring Boot 4.1.2, Spring Data JPA / REST, Spring Security, JWT (Auth0), Lombok |
 | users-microservice | Java 17, Spring Boot 4.1.2, Spring Security, JWT (Auth0), Spring Mail (Gmail), Lombok |
 | Données | MySQL 8.4 |
 | DevOps | Docker (multi-stage), Docker Compose, GitHub Actions |
+| DevSecOps | SonarQube (qualité, sécurité, couverture JaCoCo), Trivy (failles des images et de la configuration Docker) |
 
 ## 3. Structure du monorepo
 
@@ -279,7 +280,8 @@ git tag vX.Y.Z  ──►  Release : même image re-taguée vX.Y.Z  ──►  m
 |---|---|
 | `java` (matrice 2 modules × **Java 17 et 21**) | MySQL 8.4 de test, `mvn verify` ; rapport Surefire publié en **artefact** à chaque exécution |
 | `frontend` | `npm ci`, build de production, tests Karma + couverture (artefact `tests-frontend-couverture`) |
-| `docker` (**needs** java + frontend) | construit les 3 images `sha-<commit>`, `up --wait` (HEALTHCHECK), `scripts/smoke-test.sh`, test de persistance ; **sur main uniquement** : publie ces mêmes images sur `ghcr.io/tasnime-eljed/devops-*` |
+| `sonarqube` | serveur SonarQube jetable (service du job) ; tests + couverture **JaCoCo** et analyse des 2 projets Java, analyse Angular (SonarScanner CLI) ; **Quality Gate bloquant** et blocage si une vulnérabilité est trouvée (`scripts/sonar-report.sh`, artefact `rapport-sonarqube`) |
+| `docker` (**needs** java + frontend + sonarqube) | construit les 3 images `sha-<commit>`, **Trivy** : bloque si une image a une faille CRITICAL/HIGH corrigeable ou si un Dockerfile / docker-compose a une erreur de configuration HIGH/CRITICAL (artefact `rapport-trivy`), `up --wait` (HEALTHCHECK), `scripts/smoke-test.sh`, test de persistance ; **sur main uniquement** : publie ces mêmes images sur `ghcr.io/tasnime-eljed/devops-*` |
 
 **Matrice Java** : les applications ciblent Java 17 (`<java.version>17`). La matrice vérifie qu'elles compilent et passent leurs tests aussi sur Java 21 (LTS suivante) : une montée de version est donc possible sans casser le projet.
 
@@ -289,6 +291,8 @@ git tag vX.Y.Z  ──►  Release : même image re-taguée vX.Y.Z  ──►  m
 
 ### `.github/workflows/deploy.yml` — manuel (*Actions → Deploy → Run workflow*)
 Paramètres `version` et `rollback` : met `version` en service puis, si `rollback` est rempli, **revient** à cette version et revérifie la santé.
+
+Résultats de la première analyse, failles corrigées et règles de blocage : [`docs/RAPPORT_QUALITE_SECURITE.md`](docs/RAPPORT_QUALITE_SECURITE.md).
 
 Permissions minimales : `contents: read` par défaut, `packages: write` uniquement pour les jobs qui publient. Aucun GitHub Secret n'est nécessaire (`GITHUB_TOKEN` automatique, `.env` aléatoire en CI).
 

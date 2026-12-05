@@ -56,3 +56,7 @@ backups/
 
 # Etat local des mises en service (scripts/deploy.sh)
 .deploy/
+
+# Analyses SonarQube locales
+**/.sonar/
+**/.scannerwork/
