@@ -7,7 +7,13 @@
 #   4. sur main uniquement : publication des images TESTEES sur ghcr.io
 #      avec le tag sha-<commit>. Le workflow release.yml leur ajoutera
 #      ensuite le tag vX.Y.Z SANS les reconstruire.
-#  Rapports de tests : publies en artefacts a chaque execution.
+#   5. DevSecOps :
+#      - SonarQube (en parallele) : qualite, bugs, vulnerabilites et
+#        couverture JaCoCo du code Java et Angular ; Quality Gate bloquant ;
+#      - Trivy (avant tout demarrage) : failles des 3 images Docker et
+#        erreurs de configuration des Dockerfile / docker-compose ;
+#        une faille CRITICAL ou HIGH qui a un correctif bloque le pipeline.
+#  Rapports de tests, SonarQube et Trivy : publies en artefacts.
 # =====================================================================
 name: CI
 
@@ -125,12 +131,109 @@ jobs:
           if-no-files-found: warn
 
   # ------------------------------------------------------------------
+  # SonarQube : analyse statique (qualite + securite) et couverture
+  #   Serveur SonarQube jetable demarre comme service du job : aucun
+  #   compte externe ni secret a configurer.
+  # ------------------------------------------------------------------
+  sonarqube:
+    name: SonarQube - qualite et securite du code
+    runs-on: ubuntu-latest
+    services:
+      sonarqube:
+        image: sonarqube:community
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: 'true'
+        ports:
+          - 9000:9000
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-test-root
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-test-root --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      SONAR_HOST_URL: http://localhost:9000
+      TEST_DB_USER: root
+      TEST_DB_PASSWORD: ci-test-root
+      SONAR_MAVEN: >-
+        org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent verify
+        org.jacoco:jacoco-maven-plugin:0.8.16:report
+        org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar
+        -Dsonar.qualitygate.wait=true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # historique complet : SonarQube attribue chaque ligne a un commit
+
+      - name: Java 17 (Temurin) + cache Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+
+      - name: Attendre SonarQube et creer un jeton (jamais affiche)
+        run: |
+          for i in $(seq 1 60); do
+            curl -fs "$SONAR_HOST_URL/api/system/status" | grep -q '"status":"UP"' && break
+            sleep 5
+          done
+          curl -fs "$SONAR_HOST_URL/api/system/status" | grep -q '"status":"UP"' || { echo "::error::SonarQube n'a pas demarre"; exit 1; }
+          PASS="Ci-$(openssl rand -hex 16)-9x"
+          echo "::add-mask::$PASS"
+          curl -fsS -u admin:admin -X POST "$SONAR_HOST_URL/api/users/change_password" \
+            --data-urlencode "login=admin" --data-urlencode "previousPassword=admin" --data-urlencode "password=$PASS"
+          TOKEN=$(curl -fsS -u "admin:$PASS" -X POST "$SONAR_HOST_URL/api/user_tokens/generate" \
+            -d "name=ci-${{ github.run_id }}&type=USER_TOKEN" | jq -r .token)
+          echo "::add-mask::$TOKEN"
+          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Analyse backend (tests + couverture JaCoCo + SonarQube)
+        working-directory: backend
+        env:
+          TEST_DB_URL: jdbc:mysql://127.0.0.1:3307/departement_employee_test?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+        run: mvn -B $SONAR_MAVEN -Dsonar.projectKey=devops-backend -Dsonar.projectName=devops-backend
+
+      - name: Analyse users-microservice (tests + couverture JaCoCo + SonarQube)
+        working-directory: users-microservice
+        env:
+          TEST_DB_URL: jdbc:mysql://127.0.0.1:3307/users_db_test?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+        run: mvn -B $SONAR_MAVEN -Dsonar.projectKey=devops-users-microservice -Dsonar.projectName=devops-users-microservice
+
+      - name: Analyse frontend Angular (SonarScanner CLI)
+        run: |
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
+            -e SONAR_HOST_URL -e SONAR_TOKEN -e SONAR_USER_HOME=/tmp/.sonar \
+            -v "$PWD/frontend:/usr/src" \
+            sonarsource/sonar-scanner-cli:latest \
+            -Dsonar.projectKey=devops-frontend -Dsonar.projectName=devops-frontend \
+            -Dsonar.sources=src -Dsonar.exclusions='**/*.spec.ts' \
+            -Dsonar.tests=src -Dsonar.test.inclusions='**/*.spec.ts' \
+            -Dsonar.qualitygate.wait=true
+
+      - name: Rapport qualite (resume du job + blocage si vulnerabilite)
+        if: always() && env.SONAR_TOKEN != ''
+        run: bash scripts/sonar-report.sh devops-backend devops-users-microservice devops-frontend
+
+      - name: Rapport SonarQube (artefact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapport-sonarqube
+          path: sonar-report.md
+          if-no-files-found: warn
+
+  # ------------------------------------------------------------------
   # Images Docker (apres les tests) + tests de bout en bout + publication
   # ------------------------------------------------------------------
   docker:
     name: Docker - images, tests de bout en bout, publication
     runs-on: ubuntu-latest
-    needs: [ java, frontend ]
+    needs: [ java, frontend, sonarqube ]
     permissions:
       contents: read
       packages: write      # publication sur ghcr.io (uniquement sur main)
@@ -158,6 +261,39 @@ jobs:
 
       - name: Construire les 3 images (tag sha-<commit>)
         run: docker compose build
+
+      # ---- Trivy : aucune image n'est demarree ni publiee si elle a une faille corrigeable ----
+      - name: Trivy - failles des images (CRITICAL/HIGH corrigeables = blocage)
+        run: |
+          mkdir -p trivy-reports
+          fail=0
+          for svc in backend users-microservice frontend; do
+            img="$IMAGE_REGISTRY/devops-$svc:$IMAGE_TAG"
+            echo "::group::Trivy $img"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$HOME/.cache/trivy:/root/.cache/trivy" -v "$PWD/trivy-reports:/out" \
+              aquasec/trivy:0.77.0 image --scanners vuln --severity HIGH,CRITICAL \
+              --ignore-unfixed --exit-code 1 --format table --output "/out/image-$svc.txt" "$img" || fail=1
+            cat "trivy-reports/image-$svc.txt"
+            echo "::endgroup::"
+          done
+          [ "$fail" = 0 ] || { echo "::error::Trivy : faille CRITICAL/HIGH corrigeable dans une image (voir l'artefact rapport-trivy)"; exit 1; }
+
+      - name: Trivy - configuration Dockerfile et docker-compose
+        run: |
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" -v "$PWD/trivy-reports:/out" \
+            aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --exit-code 1 \
+            --skip-dirs /src/frontend/node_modules --format table --output /out/config.txt /src \
+            || { cat trivy-reports/config.txt; echo "::error::Trivy : erreur de configuration HIGH/CRITICAL"; exit 1; }
+          cat trivy-reports/config.txt
+
+      - name: Rapport Trivy (artefact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapport-trivy
+          path: trivy-reports/
+          if-no-files-found: warn
 
       - name: Demarrer la pile et attendre les HEALTHCHECK
         run: docker compose up -d --no-build --wait --wait-timeout 300
